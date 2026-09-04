@@ -1,195 +1,203 @@
 from fastapi import FastAPI, HTTPException
-from pathlib import Path
-import json
+from fastapi.middleware.cors import CORSMiddleware
+from functools import lru_cache
+
+import prediction_service as ps
 
 
 app = FastAPI(
-    title="F1 Prediction API",
-    description="2026 Formula 1 qualifying ve race tahmin servisi",
-    version="1.0.0"
+    title="F1 Prediction System API",
+    version="3.0.0",
+    description="2026 F1 qualifying and race prediction API"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
-# ============================================================
-# PATHS
-# ============================================================
-
-BASE_DIR = Path(__file__).resolve().parent
-PREDICTIONS_DIR = BASE_DIR / "predictions"
+@lru_cache(maxsize=1)
+def schedule_cache():
+    return ps.get_2026_schedule()
 
 
-# ============================================================
-# LOAD PREDICTIONS
-# ============================================================
+def race_to_json(race):
+    return {
+        "season": 2026,
+        "round": int(race["round"]),
+        "race_name": race["raceName"],
+        "date": race["date"],
+        "circuit": race["Circuit"]["circuitName"],
+        "circuit_id": race["Circuit"]["circuitId"],
+    }
 
-def load_prediction_files():
-    """
-    predictions klasöründeki bütün JSON dosyalarını yükler.
-    """
-
-    predictions = []
-
-    if not PREDICTIONS_DIR.exists():
-        return predictions
-
-    for file in PREDICTIONS_DIR.glob("*.json"):
-
-        try:
-
-            with open(file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
-            predictions.append(data)
-
-        except (json.JSONDecodeError, OSError):
-
-            continue
-
-    return predictions
-
-
-# ============================================================
-# CURRENT PREDICTION
-# ============================================================
-
-def get_current_prediction():
-
-    predictions = load_prediction_files()
-
-    if not predictions:
-        return None
-
-    # En yüksek round numarasını aktif yarış kabul ediyoruz.
-    predictions.sort(
-        key=lambda x: x.get("round", 0),
-        reverse=True
-    )
-
-    return predictions[0]
-
-
-# ============================================================
-# HOME
-# ============================================================
 
 @app.get("/")
-def home():
-
-    current = get_current_prediction()
-
-    if current is None:
-
-        return {
-            "message": "F1 Prediction API çalışıyor!",
-            "status": "ok",
-            "season": None,
-            "round": None
+def root():
+    return {
+        "service": "F1 Prediction System",
+        "version": "3.0.0",
+        "status": "running",
+        "endpoints": {
+            "races": "/api/v1/races",
+            "current": "/api/v1/predictions/current",
+            "round": "/api/v1/predictions/{round_number}",
+            "docs": "/docs",
         }
-
-    return {
-
-        "message": "F1 Prediction API çalışıyor!",
-
-        "status": "ok",
-
-        "season": current.get("season"),
-
-        "round": current.get("round"),
-
-        "race": current.get("race"),
-
-        "circuit": current.get("circuit")
     }
 
 
-# ============================================================
-# CURRENT PREDICTION
-# ============================================================
-
-@app.get("/api/v1/predictions/current")
-def get_current():
-
-    current = get_current_prediction()
-
-    if current is None:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Henüz tahmin dosyası bulunamadı."
-        )
-
-    return current
-
-
-# ============================================================
-# ALL PREDICTIONS
-# ============================================================
-
-@app.get("/api/v1/predictions")
-def get_predictions():
-
-    predictions = load_prediction_files()
-
+@app.get("/api/v1/health")
+def health():
     return {
-        "count": len(predictions),
-        "predictions": predictions
+        "status": "healthy",
+        "service": "f1-prediction-system"
     }
 
 
-# ============================================================
-# SPECIFIC ROUND
-# ============================================================
+@app.get("/api/v1/races")
+def races():
+    """2026 takvimindeki tüm yarışları döndürür."""
+    try:
+        schedule_cache.cache_clear()
+        schedule = ps.get_2026_schedule()
+        return {
+            "season": 2026,
+            "races": [race_to_json(r) for r in schedule]
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/v1/predictions/{round_number}")
-def get_prediction_by_round(round_number: int):
 
-    predictions = load_prediction_files()
+@app.get("/api/v1/races/upcoming")
+def upcoming_races():
+    """Bugünden itibaren gelecek 2026 yarışlarını döndürür."""
+    try:
+        races = ps.get_upcoming_races()
+        return {
+            "season": 2026,
+            "races": [race_to_json(r) for r in races]
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
-    for prediction in predictions:
 
-        if prediction.get("round") == round_number:
-
-            return prediction
-
-    raise HTTPException(
-        status_code=404,
-        detail=f"Round {round_number} için tahmin bulunamadı."
+@lru_cache(maxsize=16)
+def generate_prediction(round_number: int):
+    return ps.predict_selected_round(
+        round_number,
+        save_files=True
     )
 
 
-# ============================================================
-# CURRENT QUALIFYING
-# ============================================================
+@app.get("/api/v1/predictions/current")
+def current_predictions():
+    """Sıradaki gelecek yarışın tahminini döndürür."""
+    try:
+        race = ps.get_next_race()
+        return generate_prediction(int(race["round"]))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/v1/predictions/{round_number}")
+def round_predictions(round_number: int):
+    """Seçilen 2026 round için qualifying + race tahmini üretir."""
+    if round_number < 1 or round_number > 30:
+        raise HTTPException(
+            status_code=400,
+            detail="Geçersiz round numarası."
+        )
+
+    try:
+        # Takvimde gerçekten var mı kontrol et.
+        ps.get_race_by_round(round_number)
+        return generate_prediction(round_number)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
 
 @app.get("/api/v1/predictions/current/qualifying")
-def get_current_qualifying():
+def current_qualifying():
+    try:
+        race = ps.get_next_race()
+        data = generate_prediction(int(race["round"]))
+        return data["qualifying"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
-    current = get_current_prediction()
-
-    if current is None:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Henüz tahmin bulunamadı."
-        )
-
-    return current["prediction"]["qualifying"]
-
-
-# ============================================================
-# CURRENT RACE
-# ============================================================
 
 @app.get("/api/v1/predictions/current/race")
-def get_current_race():
+def current_race():
+    try:
+        race = ps.get_next_race()
+        data = generate_prediction(int(race["round"]))
+        return data["race"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
-    current = get_current_prediction()
 
-    if current is None:
+@app.get("/api/v1/predictions/{round_number}/qualifying")
+def round_qualifying(round_number: int):
+    try:
+        data = generate_prediction(round_number)
+        return data["qualifying"]
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
-        raise HTTPException(
-            status_code=404,
-            detail="Henüz tahmin bulunamadı."
+
+@app.get("/api/v1/predictions/{round_number}/race")
+def round_race(round_number: int):
+    try:
+        data = generate_prediction(round_number)
+        return data["race"]
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/api/v1/predictions/{round_number}/driver/{driver_code}")
+def round_driver(round_number: int, driver_code: str):
+    """Seçilen round + driver için qualifying ve race detayını döndürür."""
+    try:
+        data = generate_prediction(round_number)
+        code = driver_code.upper()
+
+        q = next(
+            (
+                p for p in data["qualifying"]["predictions"]
+                if str(p.get("driverCode", "")).upper() == code
+            ),
+            None
         )
 
-    return current["prediction"]["race"]
+        r = next(
+            (
+                p for p in data["race"]["predictions"]
+                if str(p.get("driverCode", "")).upper() == code
+            ),
+            None
+        )
+
+        if q is None and r is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Driver code bulunamadı: {driver_code}"
+            )
+
+        return {
+            "season": data["season"],
+            "round": data["round"],
+            "race": data["race"],
+            "circuit": data["circuit"],
+            "qualifying": q,
+            "race_prediction": r
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))

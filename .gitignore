@@ -3,3 +3,11 @@ __pycache__/
 .venv/
 venv/
 .env
+*.log
+
+# Local data / generated files
+data/
+models/
+*.db
+*.sqlite
+*.sqlite3
